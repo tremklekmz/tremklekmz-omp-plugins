@@ -4,6 +4,12 @@ Release history for `prompt-polish`. Versions match this plugin's `package.json`
 
 ## Unreleased
 
+## 1.1.1
+
+### Fixed
+
+- The plugin loads again on OMP 19.2, which replaced `@oh-my-pi/pi-tui` and removed `@oh-my-pi/pi-tui/native/overlay`; the review dialog is now built from the new pi-tui nodes (native sheet in Tern, keyboard rows elsewhere). Requires OMP 19.2 or newer.
+
 ## 1.1.0
 
 ### Added

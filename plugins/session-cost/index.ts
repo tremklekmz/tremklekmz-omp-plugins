@@ -1,28 +1,21 @@
 import * as path from "node:path";
-import type { ExtensionAPI, ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionTheme,
+  ExtensionUiHost,
+  KeybindingsManager,
+} from "@oh-my-pi/pi-coding-agent";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import {
-  col,
-  item,
-  list,
-  type NativeNode,
-  type NativeUiEvent,
-  text,
-  type Component,
-  type KeybindingsManager,
-  matchesKey,
-  type Theme,
-  type TUI,
-  truncateToWidth,
-  visibleWidth,
-} from "@oh-my-pi/pi-tui";
-import { actionBar, actionButton, itemIndex } from "@oh-my-pi/pi-tui/native/overlay";
+import { type JSX, type JSXNode, jsx, type KeyEvent, nativeRendering, nativeSupports, signal, untrack } from "@oh-my-pi/pi-tui";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { buildReport, type CostReport } from "./report";
 import { loadTranscripts } from "./transcripts";
 import { formatCost, type Page, rootPage, textSummary } from "./view";
 
 const COST_COLUMN = 11;
 const FOOTER = "↑↓ move · enter open · ← back · r refresh · esc close";
+const TOOLTIP_KEYS: Readonly<Record<string, string>> = { escape: "esc", enter: "⏎", left: "←" };
 
 async function collectReport(ctx: ExtensionCommandContext): Promise<CostReport> {
   const sessions = ctx.sessionManager;
@@ -43,6 +36,34 @@ async function collectReport(ctx: ExtensionCommandContext): Promise<CostReport> 
   });
 }
 
+/**
+ * A pi-tui node of `kind` with props typed as its JSX tag's. JSX syntax is out: omp's extension
+ * loader does not resolve the automatic JSX runtime import.
+ */
+function node<K extends keyof JSX.IntrinsicElements>(kind: K, props: JSX.IntrinsicElements[K]): JSXNode {
+  return jsx(kind, props as Readonly<Record<string, unknown>>);
+}
+
+/**
+ * A clickable action (role `omp.btn`) whose click sends `act`: a `button` where the terminal draws
+ * that kind, else the row (label, keycap) older Tern builds style by role.
+ */
+function actionButton(label: string, act: string, keys?: string): JSXNode {
+  const title = keys ? `${label}  ${TOOLTIP_KEYS[keys] ?? keys}` : label;
+  return () =>
+    nativeSupports("button")
+      ? node("button", { key: act, role: "omp.btn", text: label, actions: { click: act }, title, keys: keys ? [keys] : undefined })
+      : node("row", {
+          key: act,
+          role: "omp.btn",
+          gap: "xs",
+          align: "center",
+          actions: { click: act },
+          title,
+          children: [node("text", { text: label }), keys ? node("kbd", { keys: [keys] }) : null],
+        });
+}
+
 interface Frame {
   key: string;
   page: Page;
@@ -50,16 +71,17 @@ interface Frame {
   offset: number;
 }
 
-class CostView implements Component {
-  readonly nativeOverlay = { role: "omp.overlay.session-cost", head: "Session cost", size: "lg" } as const;
+class CostView {
   #stack: Frame[];
   #pageSequence = 0;
   #notice: string | undefined;
+  /** Bumped on every state change: the views read it to repaint. */
+  readonly #revision = signal(0);
 
   constructor(
     report: CostReport,
-    private readonly tui: TUI,
-    private readonly theme: Theme,
+    private readonly ui: ExtensionUiHost,
+    private readonly theme: ExtensionTheme,
     private readonly keybindings: KeybindingsManager,
     private readonly done: () => void,
     private readonly reload: () => Promise<CostReport>,
@@ -71,97 +93,173 @@ class CostView implements Component {
     return this.#stack[this.#stack.length - 1]!;
   }
 
-  handleInput(data: string): void {
+  #changed(): void {
+    this.#revision.set(untrack(this.#revision) + 1);
+  }
+
+  /** Tern: a native sheet of semantic nodes. Other terminals: the same dialog drawn as rows. */
+  view(): JSXNode {
+    const onKey = (key: KeyEvent): boolean => {
+      if (key.kind === "release") return false;
+      this.#handleKey(key);
+      this.#changed();
+      return true;
+    };
+    // The dialog is modal: pastes never reach the editor underneath.
+    const onPaste = (): boolean => true;
+    if (!nativeRendering()) {
+      return node("canvas", {
+        paint: width => {
+          this.#revision();
+          return this.#render(width);
+        },
+        onKey,
+        onPaste,
+      });
+    }
+    return node("overlay", {
+      role: "omp.overlay.session-cost",
+      head: "Session cost",
+      size: "lg",
+      anchor: "center",
+      modal: true,
+      children: node("col", {
+        gap: "md",
+        onKey,
+        onPaste,
+        onAction: act => this.#action(act),
+        children: () => {
+          this.#revision();
+          return this.#describe();
+        },
+      }),
+    });
+  }
+
+  #handleKey(key: KeyEvent): void {
+    const id = key.id;
     const frame = this.#frame;
     const last = Math.max(0, frame.page.rows.length - 1);
     const page = this.#rowCapacity();
-    if (this.keybindings.matches(data, "app.interrupt") || matchesKey(data, "q")) {
+    if (this.keybindings.matches(key, "app.interrupt") || id === "q") {
       this.done();
-    } else if (matchesKey(data, "escape")) {
+    } else if (id === "escape") {
       if (this.#stack.length > 1) this.#stack.pop();
       else this.done();
-    } else if (matchesKey(data, "left") || matchesKey(data, "backspace")) {
-      if (this.#stack.length > 1) this.#stack.pop();
-    } else if (matchesKey(data, "up") || matchesKey(data, "k")) {
+    } else if (id === "left" || id === "backspace") {
+      this.#back();
+    } else if (id === "up" || id === "k") {
       frame.selected = Math.max(0, frame.selected - 1);
-    } else if (matchesKey(data, "down") || matchesKey(data, "j")) {
+    } else if (id === "down" || id === "j") {
       frame.selected = Math.min(last, frame.selected + 1);
-    } else if (matchesKey(data, "pageUp")) {
+    } else if (id === "pageUp") {
       frame.selected = Math.max(0, frame.selected - page);
-    } else if (matchesKey(data, "pageDown")) {
+    } else if (id === "pageDown") {
       frame.selected = Math.min(last, frame.selected + page);
-    } else if (matchesKey(data, "home")) {
+    } else if (id === "home") {
       frame.selected = 0;
-    } else if (matchesKey(data, "end")) {
+    } else if (id === "end") {
       frame.selected = Math.max(0, last);
-    } else if (matchesKey(data, "enter") || matchesKey(data, "right")) {
-      const open = frame.page.rows[frame.selected]?.open;
-      if (open) this.#stack.push({ key: `page-${this.#pageSequence++}`, page: open(), selected: 0, offset: 0 });
-    } else if (matchesKey(data, "r")) {
-      this.#notice = "Refreshing…";
-      this.reload().then(
-        report => {
-          this.#stack = [{ key: `page-${this.#pageSequence++}`, page: rootPage(report), selected: 0, offset: 0 }];
-          this.#notice = undefined;
-          this.tui.requestRender();
-        },
-        (error: unknown) => {
-          this.#notice = `Refresh failed: ${error instanceof Error ? error.message : String(error)}`;
-          this.tui.requestRender();
-        },
-      );
+    } else if (id === "enter" || id === "right") {
+      this.#open();
+    } else if (id === "r") {
+      this.#refresh();
     }
   }
 
-  describe(): NativeNode {
-    const { key, page, selected } = this.#frame;
-    const buttons: (NativeNode | null)[] = [];
-    if (this.#stack.length > 1) buttons.push(actionButton("Back", "back", { keys: "left" }));
-    buttons.push(actionButton("Refresh", "refresh", { keys: "r" }), null, actionButton("Close", "close"));
-    return col([
-      ...(this.#stack.length > 1 ? [text(this.#stack.slice(1).map(frame => frame.page.title).join(" › "))] : []),
-      ...page.header.map(line => text([{ t: line, s: "muted" }])),
-      list(
-        page.rows.map((row, index) => item(`row-${index}`, {
-          label: [{ t: row.label, s: row.muted ? "dim" : undefined }],
-          detail: row.detail,
-          value: row.cost === undefined ? undefined : formatCost(row.cost),
-          hint: row.open ? ["Open"] : undefined,
-        })),
-        { selected: page.rows.length ? `row-${selected}` : null, empty: page.empty, actions: { click: "activate" } },
+  #back(): void {
+    if (this.#stack.length > 1) this.#stack.pop();
+  }
+
+  #open(): void {
+    const open = this.#frame.page.rows[this.#frame.selected]?.open;
+    if (open) this.#stack.push({ key: `page-${this.#pageSequence++}`, page: open(), selected: 0, offset: 0 });
+  }
+
+  #refresh(): void {
+    this.#notice = "Refreshing…";
+    this.reload().then(
+      report => {
+        this.#stack = [{ key: `page-${this.#pageSequence++}`, page: rootPage(report), selected: 0, offset: 0 }];
+        this.#notice = undefined;
+        this.#changed();
+      },
+      (error: unknown) => {
+        this.#notice = `Refresh failed: ${error instanceof Error ? error.message : String(error)}`;
+        this.#changed();
+      },
+    );
+  }
+
+  #action(act: string): void {
+    if (act === "close") this.done();
+    else if (act === "back") this.#back();
+    else if (act === "refresh") this.#refresh();
+    else return;
+    this.#changed();
+  }
+
+  /** A list event from `frame`'s list; events from a page no longer shown are dropped. */
+  #pick(frame: Frame, item: string, activate: boolean): void {
+    if (frame !== this.#frame || !item.startsWith("row-")) return;
+    const index = Number(item.slice("row-".length));
+    if (!Number.isInteger(index) || index < 0 || index >= frame.page.rows.length) return;
+    frame.selected = index;
+    if (activate) this.#open();
+    this.#changed();
+  }
+
+  #describe(): JSXNode {
+    const frame = this.#frame;
+    const { key, page, selected } = frame;
+    const nested = this.#stack.length > 1;
+    return [
+      nested ? node("text", { key: "trail", text: this.#stack.slice(1).map(item => item.page.title).join(" › ") }) : null,
+      ...page.header.map((line, index) => node("text", { key: `header-${index}`, spans: [{ t: line, s: "muted" }] })),
+      node("list", {
         key,
-      ),
-      ...(this.#notice ? [text(this.#notice)] : []),
-      actionBar(buttons),
-    ], { gap: "md" });
-  }
-
-  handleNativeEvent(event: NativeUiEvent): void {
-    if (event.type === "action") {
-      if (event.act === "close") this.done();
-      else if (event.act === "back") this.handleInput("\x1b[D");
-      else if (event.act === "refresh") this.handleInput("r");
-    } else if (event.type === "select" || event.type === "activate") {
-      if (event.key !== this.#frame.key) return;
-      const index = itemIndex(event.item, "row-");
-      if (index < 0 || index >= this.#frame.page.rows.length) return;
-      this.#frame.selected = index;
-      if (event.type === "activate") this.handleInput("\r");
-    }
-    this.tui.requestRender();
+        selected: page.rows.length ? `row-${selected}` : null,
+        empty: page.empty,
+        actions: { click: "activate" },
+        onSelect: item => this.#pick(frame, item, false),
+        onActivate: item => this.#pick(frame, item, true),
+        children: page.rows.map((row, index) =>
+          node("item", {
+            key: `row-${index}`,
+            label: [row.muted ? { t: row.label, s: "dim" } : { t: row.label }],
+            detail: row.detail,
+            value: row.cost === undefined ? undefined : formatCost(row.cost),
+            hint: row.open ? ["Open"] : undefined,
+          }),
+        ),
+      }),
+      this.#notice ? node("text", { key: "notice", text: this.#notice }) : null,
+      node("row", {
+        key: "actions",
+        role: "omp.actions",
+        gap: "sm",
+        align: "center",
+        children: [
+          nested ? actionButton("Back", "back", "left") : null,
+          actionButton("Refresh", "refresh", "r"),
+          node("spacer", { grow: 1 }),
+          actionButton("Close", "close"),
+        ],
+      }),
+    ];
   }
 
   #rowCapacity(): number {
-    return Math.max(5, Math.min(20, this.tui.terminal.rows - this.#frame.page.header.length - 8));
+    return Math.max(5, Math.min(20, this.ui.size().rows - this.#frame.page.header.length - 8));
   }
 
-  render(width: number): readonly string[] {
+  #render(width: number): readonly string[] {
     const { theme } = this;
     const frame = this.#frame;
     const { page } = frame;
     const lines = [
-      truncateToWidth(theme.bold(theme.fg("accent", this.#stack.map(item => item.page.title).join(" › "))), width),
-      ...page.header.map(line => truncateToWidth(theme.fg("muted", line), width)),
+      truncate(theme.bold(theme.fg("accent", this.#stack.map(item => item.page.title).join(" › "))), width),
+      ...page.header.map(line => truncate(theme.fg("muted", line), width)),
       "",
     ];
     const capacity = this.#rowCapacity();
@@ -171,22 +269,22 @@ class CostView implements Component {
     for (let index = frame.offset; index < Math.min(page.rows.length, frame.offset + capacity); index++) {
       const row = page.rows[index]!;
       const selected = index === frame.selected;
-      const label = truncateToWidth(row.label + (row.open ? " ›" : ""), textWidth);
+      const label = truncate(row.label + (row.open ? " ›" : ""), textWidth);
       const room = textWidth - visibleWidth(label);
-      const detail = row.detail && room > 6 ? truncateToWidth(`  ${row.detail}`, room) : "";
+      const detail = row.detail && room > 6 ? truncate(`  ${row.detail}`, room) : "";
       const padding = " ".repeat(Math.max(0, room - visibleWidth(detail)));
       const styledLabel = selected ? theme.bold(theme.fg("accent", label)) : row.muted ? theme.fg("dim", label) : label;
       const cost = (row.cost === undefined ? "" : formatCost(row.cost)).padStart(COST_COLUMN);
       lines.push(
-        truncateToWidth(
+        truncate(
           `${selected ? theme.fg("accent", "❯ ") : "  "}${styledLabel}${theme.fg("dim", detail)}${padding} ${row.muted ? theme.fg("dim", cost) : cost}`,
           width,
         ),
       );
     }
-    if (page.rows.length === 0 && page.empty) lines.push(theme.fg("dim", truncateToWidth(page.empty, width)));
+    if (page.rows.length === 0 && page.empty) lines.push(theme.fg("dim", truncate(page.empty, width)));
     const position = page.rows.length > capacity ? `${frame.selected + 1}/${page.rows.length} · ` : "";
-    lines.push("", truncateToWidth(theme.fg("dim", this.#notice ?? `${position}${FOOTER}`), width));
+    lines.push("", truncate(theme.fg("dim", this.#notice ?? `${position}${FOOTER}`), width));
     return lines;
   }
 }
@@ -201,9 +299,9 @@ export default function sessionCost(pi: ExtensionAPI) {
         return;
       }
       await ctx.ui.custom<void>(
-        (tui, theme, keybindings, done) =>
-          new CostView(report, tui, theme, keybindings, () => done(), () => collectReport(ctx)),
-        { overlay: true, overlayOptions: { anchor: "center", width: "90%", maxHeight: "90%" } },
+        (ui, theme, keybindings, done) =>
+          new CostView(report, ui, theme, keybindings, () => done(), () => collectReport(ctx)).view(),
+        { overlay: true },
       );
     },
   });

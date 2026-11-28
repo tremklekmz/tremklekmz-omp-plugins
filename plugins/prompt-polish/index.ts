@@ -1,22 +1,16 @@
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionTheme,
+  ExtensionUiHost,
+  KeybindingsManager,
+  KeyId,
+} from "@oh-my-pi/pi-coding-agent";
 import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
-import {
-  col,
-  type Component,
-  type KeybindingsManager,
-  type KeyId,
-  matchesKey,
-  type NativeNode,
-  type NativeUiEvent,
-  span,
-  text,
-  type Theme,
-  type TUI,
-  truncateToWidth,
-  wrapTextWithAnsi,
-} from "@oh-my-pi/pi-tui";
-import { actionBar, actionButton } from "@oh-my-pi/pi-tui/native/overlay";
+import { type JSX, type JSXNode, jsx, type KeyEvent, nativeRendering, nativeSupports, signal, untrack } from "@oh-my-pi/pi-tui";
+import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
 import {
   changeCount,
   type DiffPart,
@@ -37,6 +31,62 @@ const PASS_TIMEOUT_MS = 120_000;
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 // Terminal control characters from model output must never reach the screen; keep newlines and tabs.
 const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+const TOOLTIP_KEYS: Readonly<Record<string, string>> = { escape: "esc", enter: "⏎" };
+
+interface ButtonOptions {
+  /** Sibling identity key; defaults to the action id. */
+  readonly key?: string;
+  /** Key id of the keyboard path the button mirrors, drawn as a keycap. */
+  readonly keys?: string;
+  /** The view's hero action. */
+  readonly tone?: "accent";
+  /** Tooltip; defaults to the label plus the keycap. */
+  readonly title?: string;
+  /** Why the action cannot run now: the button dims and a click sends nothing. */
+  readonly disabled?: string;
+}
+
+/**
+ * A pi-tui node of `kind` with props typed as its JSX tag's. JSX syntax is out: omp's extension
+ * loader does not resolve the automatic JSX runtime import.
+ */
+function node<K extends keyof JSX.IntrinsicElements>(kind: K, props: JSX.IntrinsicElements[K]): JSXNode {
+  return jsx(kind, props as Readonly<Record<string, unknown>>);
+}
+
+/**
+ * A clickable action (role `omp.btn`) whose click sends `act`: a `button` where the terminal draws
+ * that kind, else the row (label, keycap) older Tern builds style by role.
+ */
+function actionButton(label: string, act: string, options: ButtonOptions = {}): JSXNode {
+  const { keys, disabled } = options;
+  const title = options.title ?? (keys ? `${label}  ${TOOLTIP_KEYS[keys] ?? keys}` : label);
+  const tone = disabled === undefined ? options.tone : "muted";
+  const key = options.key ?? act;
+  return () =>
+    nativeSupports("button")
+      ? node("button", {
+          key,
+          role: "omp.btn",
+          text: label,
+          actions: { click: act },
+          title,
+          keys: keys ? [keys] : undefined,
+          variant: tone === "accent" ? "primary" : undefined,
+          tone,
+          disabled: disabled === undefined ? undefined : disabled || true,
+        })
+      : node("row", {
+          key,
+          role: "omp.btn",
+          gap: "xs",
+          align: "center",
+          actions: disabled === undefined ? { click: act } : undefined,
+          title,
+          tone,
+          children: [node("text", { text: label }), keys ? node("kbd", { keys: [keys] }) : null],
+        });
+}
 
 async function loadConfig(cwd: string): Promise<{ config: PolishConfig; warnings: string[] }> {
   try {
@@ -130,8 +180,7 @@ type ViewName = "rewrite" | "changes" | "original";
 const VIEWS: readonly ViewName[] = ["rewrite", "changes", "original"];
 const VIEW_LABELS: Record<ViewName, string> = { rewrite: "Rewrite", changes: "Changes", original: "Original" };
 
-class PolishView implements Component {
-  readonly nativeOverlay = { role: "omp.overlay.prompt-polish", head: "Polish prompt", size: "lg" } as const;
+class PolishView {
   #view: ViewName = "rewrite";
   #scroll = 0;
   #working: AbortController | undefined;
@@ -140,11 +189,15 @@ class PolishView implements Component {
   #notice: string | undefined;
   #diff: { candidate: Candidate; parts: DiffPart[] } | undefined;
   #closed = false;
+  /** Tern draws semantic nodes; other terminals draw `#render`'s rows. Fixed when the dialog opens. */
+  readonly #native = nativeRendering();
+  /** Bumped on every state change: the views read it to repaint. */
+  readonly #revision = signal(0);
 
   constructor(
     private readonly run: PolishRun,
-    private readonly tui: TUI,
-    private readonly theme: Theme,
+    private readonly ui: ExtensionUiHost,
+    private readonly theme: ExtensionTheme,
     private readonly keybindings: KeybindingsManager,
     private readonly done: (outcome: Outcome) => void,
     pending: PassRequest | undefined,
@@ -152,12 +205,58 @@ class PolishView implements Component {
     if (pending) this.#start(pending);
   }
 
+  #changed(): void {
+    this.#revision.set(untrack(this.#revision) + 1);
+  }
+
+  view(): JSXNode {
+    const onKey = (key: KeyEvent): boolean => {
+      if (key.kind === "release") return false;
+      this.#handleKey(key);
+      this.#changed();
+      return true;
+    };
+    // The dialog is modal: pastes never reach the editor underneath.
+    const onPaste = (): boolean => true;
+    if (!this.#native) {
+      return node("canvas", {
+        paint: width => {
+          this.#revision();
+          return this.#render(width);
+        },
+        onKey,
+        onPaste,
+      });
+    }
+    return node("overlay", {
+      role: "omp.overlay.prompt-polish",
+      head: "Polish prompt",
+      size: "lg",
+      anchor: "center",
+      modal: true,
+      children: node("col", {
+        gap: "md",
+        onKey,
+        onPaste,
+        onAction: act => {
+          this.#act(act);
+          this.#changed();
+        },
+        children: () => {
+          this.#revision();
+          return this.#describe();
+        },
+      }),
+    });
+  }
+
   #start(request: PassRequest): void {
     const controller = new AbortController();
     this.#working = controller;
     this.#notice = undefined;
     this.#startedAt = Date.now();
-    this.#timer = setInterval(() => this.tui.requestRender(), 100);
+    // Tern shows no elapsed time; only the rows need a clock.
+    if (!this.#native) this.#timer = setInterval(() => this.#changed(), 100);
     this.run.pass(request, controller.signal).then(
       () => {
         this.#view = "rewrite";
@@ -173,7 +272,7 @@ class PolishView implements Component {
       if (this.#closed) return;
       // Cancelling the very first pass leaves nothing to review.
       if (controller.signal.aborted && !this.run.current) this.#close("cancel");
-      else this.tui.requestRender();
+      else this.#changed();
     });
   }
 
@@ -183,35 +282,24 @@ class PolishView implements Component {
     this.done(outcome);
   }
 
-  dispose(): void {
-    this.#closed = true;
-    clearInterval(this.#timer);
-    this.#working?.abort();
-  }
-
-  handleInput(data: string): void {
-    if (matchesKey(data, "escape") || this.keybindings.matches(data, "app.interrupt") || matchesKey(data, "q")) this.#act("cancel");
-    else if (matchesKey(data, "enter") || matchesKey(data, "a")) this.#act("accept");
-    else if (matchesKey(data, "e")) this.#act("edit");
-    else if (matchesKey(data, "r")) this.#act("refine");
-    else if (matchesKey(data, "b")) this.#act("previous");
-    else if (matchesKey(data, "f")) this.#act("next");
-    else if (matchesKey(data, "tab") || matchesKey(data, "v")) this.#act("cycle");
-    else if (matchesKey(data, "d")) this.#act("view:changes");
-    else if (matchesKey(data, "o")) this.#act("view:original");
-    else if (/^[1-9]$/.test(data) && INTENSITIES[Number(data) - 1]) this.#act(`style:${INTENSITIES[Number(data) - 1]}`);
-    else if (matchesKey(data, "up") || matchesKey(data, "k")) this.#scroll = Math.max(0, this.#scroll - 1);
-    else if (matchesKey(data, "down") || matchesKey(data, "j")) this.#scroll++;
-    else if (matchesKey(data, "pageUp")) this.#scroll = Math.max(0, this.#scroll - this.#bodyRows());
-    else if (matchesKey(data, "pageDown")) this.#scroll += this.#bodyRows();
-    else if (matchesKey(data, "home")) this.#scroll = 0;
-    else if (matchesKey(data, "end")) this.#scroll = Number.MAX_SAFE_INTEGER;
-    this.tui.requestRender();
-  }
-
-  handleNativeEvent(event: NativeUiEvent): void {
-    if (event.type === "action") this.#act(event.act);
-    this.tui.requestRender();
+  #handleKey(key: KeyEvent): void {
+    const id = key.id;
+    if (id === "escape" || this.keybindings.matches(key, "app.interrupt") || id === "q") this.#act("cancel");
+    else if (id === "enter" || id === "a") this.#act("accept");
+    else if (id === "e") this.#act("edit");
+    else if (id === "r") this.#act("refine");
+    else if (id === "b") this.#act("previous");
+    else if (id === "f") this.#act("next");
+    else if (id === "tab" || id === "v") this.#act("cycle");
+    else if (id === "d") this.#act("view:changes");
+    else if (id === "o") this.#act("view:original");
+    else if (/^[1-9]$/.test(id) && INTENSITIES[Number(id) - 1]) this.#act(`style:${INTENSITIES[Number(id) - 1]}`);
+    else if (id === "up" || id === "k") this.#scroll = Math.max(0, this.#scroll - 1);
+    else if (id === "down" || id === "j") this.#scroll++;
+    else if (id === "pageUp") this.#scroll = Math.max(0, this.#scroll - this.#bodyRows());
+    else if (id === "pageDown") this.#scroll += this.#bodyRows();
+    else if (id === "home") this.#scroll = 0;
+    else if (id === "end") this.#scroll = Number.MAX_SAFE_INTEGER;
   }
 
   #act(action: string): void {
@@ -259,7 +347,7 @@ class PolishView implements Component {
   }
 
   #bodyRows(): number {
-    return Math.max(4, Math.floor(this.tui.terminal.rows * 0.9) - 9);
+    return Math.max(4, Math.floor(this.ui.size().rows * 0.9) - 9);
   }
 
   /** Styled physical lines of the active view, wrapped to `width`. */
@@ -282,21 +370,21 @@ class PolishView implements Component {
     } else {
       append(this.#view === "rewrite" ? candidate.text : this.run.draft, segment => segment);
     }
-    return logical.flatMap(line => (line ? wrapTextWithAnsi(line, width) : [""]));
+    return logical.flatMap(line => (line ? wrap(line, width) : [""]));
   }
 
-  render(width: number): readonly string[] {
+  #render(width: number): readonly string[] {
     const { theme } = this;
     const candidate = this.run.current;
     const lines = [
-      truncateToWidth(`${theme.bold(theme.fg("accent", "Polish prompt"))}${theme.fg("dim", `  ${this.#meta(candidate)}`)}`, width),
+      truncate(`${theme.bold(theme.fg("accent", "Polish prompt"))}${theme.fg("dim", `  ${this.#meta(candidate)}`)}`, width),
     ];
     if (this.#working) {
       const elapsed = Date.now() - this.#startedAt;
       const frame = SPINNER[Math.floor(elapsed / 100) % SPINNER.length]!;
       lines.push(
         "",
-        truncateToWidth(`${theme.fg("accent", frame)} Rewriting… ${theme.fg("dim", `${Math.floor(elapsed / 1000)} s`)}`, width),
+        truncate(`${theme.fg("accent", frame)} Rewriting… ${theme.fg("dim", `${Math.floor(elapsed / 1000)} s`)}`, width),
         "",
         theme.fg("dim", "esc cancel"),
       );
@@ -305,9 +393,9 @@ class PolishView implements Component {
     if (!candidate) {
       lines.push(
         "",
-        ...wrapTextWithAnsi(theme.fg("error", (this.#notice ?? "No rewrite.").replace(CONTROL, "")), width),
+        ...wrap(theme.fg("error", (this.#notice ?? "No rewrite.").replace(CONTROL, "")), width),
         "",
-        truncateToWidth(this.#styleLine(this.run.intensity), width),
+        truncate(this.#styleLine(this.run.intensity), width),
         "",
         theme.fg("dim", "r retry · 1–3 retry in that style · esc close"),
       );
@@ -315,14 +403,14 @@ class PolishView implements Component {
     }
     const changes = changeCount(this.#diffParts(candidate));
     lines.push(
-      truncateToWidth(
+      truncate(
         VIEWS.map(view => {
           const label = view === "changes" ? `${VIEW_LABELS[view]} (${changes})` : VIEW_LABELS[view];
           return view === this.#view ? theme.bold(theme.fg("accent", `[${label}]`)) : theme.fg("dim", ` ${label} `);
         }).join(" "),
         width,
       ),
-      truncateToWidth(this.#styleLine(candidate.intensity), width),
+      truncate(this.#styleLine(candidate.intensity), width),
       "",
     );
     const body = this.#bodyLines(candidate, Math.max(10, width));
@@ -333,7 +421,7 @@ class PolishView implements Component {
     const history = this.run.candidates.length > 1 ? " · b/f previous/next" : "";
     lines.push(
       "",
-      truncateToWidth(
+      truncate(
         this.#notice
           ? theme.fg("warning", this.#notice.replace(CONTROL, ""))
           : theme.fg("dim", `${position}enter use · e edit · r another pass · 1–3 restyle · tab view${history} · esc keep original`),
@@ -352,78 +440,104 @@ class PolishView implements Component {
     return `${theme.fg("dim", "Style ")}${levels.join(" ")}${theme.fg("dim", `  ${INTENSITY_HINTS[active]}`)}`;
   }
 
-  #styleButtons(active: Intensity): NativeNode[] {
+  #styleButtons(active: Intensity): JSXNode[] {
     return INTENSITIES.map((level, index) =>
       actionButton(level, `style:${level}`, {
         key: `style-${level}`,
-        keys: String(index + 1) as KeyId,
+        keys: String(index + 1),
         title: `Rewrite the original in the ${level} style: ${INTENSITY_HINTS[level]}`,
         tone: level === active ? "accent" : undefined,
       }),
     );
   }
 
-  describe(): NativeNode {
+  #describe(): JSXNode {
     const candidate = this.run.current;
-    const head = text([span("Polish prompt", "strong"), span(`  ${this.#meta(candidate)}`, "dim")]);
+    const head = node("text", { key: "head", spans: [{ t: "Polish prompt", s: "strong" }, { t: `  ${this.#meta(candidate)}`, s: "dim" }] });
     if (this.#working) {
-      return col([head, text([span("Rewriting…", "accent")]), actionBar([null, actionButton("Cancel", "cancel", { keys: "escape" })])], { gap: "md" });
+      return [
+        head,
+        node("text", { key: "working", spans: [{ t: "Rewriting…", s: "accent" }] }),
+        node("row", {
+          key: "actions",
+          role: "omp.actions",
+          gap: "sm",
+          align: "center",
+          children: [node("spacer", { grow: 1 }), actionButton("Cancel", "cancel", { keys: "escape" })],
+        }),
+      ];
     }
     if (!candidate) {
-      return col(
-        [
-          head,
-          text([span((this.#notice ?? "No rewrite.").replace(CONTROL, ""), "error")]),
-          actionBar([
+      return [
+        head,
+        node("text", { key: "error", spans: [{ t: (this.#notice ?? "No rewrite.").replace(CONTROL, ""), s: "error" }] }),
+        node("row", {
+          key: "actions",
+          role: "omp.actions",
+          gap: "sm",
+          align: "center",
+          children: [
             actionButton("Retry", "retry", { keys: "r", tone: "accent" }),
             ...this.#styleButtons(this.run.intensity),
-            null,
+            node("spacer", { grow: 1 }),
             actionButton("Close", "cancel", { keys: "escape" }),
-          ]),
-        ],
-        { gap: "md" },
-      );
+          ],
+        }),
+      ];
     }
     const changes = changeCount(this.#diffParts(candidate));
-    const views = actionBar(
-      [
-        ...VIEWS.map(view =>
-          actionButton(view === "changes" ? `${VIEW_LABELS[view]} (${changes})` : VIEW_LABELS[view], `view:${view}`, {
-            key: `view-${view}`,
-            tone: view === this.#view ? "accent" : undefined,
-          }),
-        ),
-        null,
-        ...this.#styleButtons(candidate.intensity),
-      ],
-      "views",
-    );
     const body =
       this.#view === "changes"
-        ? text(
-            this.#diffParts(candidate).map(part =>
-              span(part.text.replace(CONTROL, ""), part.kind === "add" ? "success" : part.kind === "del" ? "error del" : undefined),
-            ),
-          )
-        : text((this.#view === "rewrite" ? candidate.text : this.run.draft).replace(CONTROL, ""));
-    const buttons: (NativeNode | null)[] = [];
-    if (this.run.candidates.length > 1) {
-      buttons.push(
-        actionButton("Previous", "previous", { keys: "b", disabled: this.run.index > 0 ? undefined : "First candidate" }),
-        actionButton("Next", "next", { keys: "f", disabled: this.run.index < this.run.candidates.length - 1 ? undefined : "Latest candidate" }),
-      );
-    }
-    buttons.push(
-      actionButton("Edit", "edit", { keys: "e" }),
-      actionButton("Another pass", "refine", { keys: "r" }),
-      null,
-      actionButton("Keep original", "cancel", { keys: "escape" }),
-      actionButton("Use rewrite", "accept", { keys: "enter", tone: "accent" }),
-    );
-    return col(
-      [head, views, body, ...(this.#notice ? [text([span(this.#notice.replace(CONTROL, ""), "warning")])] : []), actionBar(buttons)],
-      { gap: "md" },
-    );
+        ? node("text", {
+            key: "body",
+            spans: this.#diffParts(candidate).map((part): TspSpan => {
+              const t = part.text.replace(CONTROL, "");
+              return part.kind === "add" ? { t, s: "success" } : part.kind === "del" ? { t, s: "error del" } : { t };
+            }),
+          })
+        : node("text", { key: "body", text: (this.#view === "rewrite" ? candidate.text : this.run.draft).replace(CONTROL, "") });
+    const history =
+      this.run.candidates.length > 1
+        ? [
+            actionButton("Previous", "previous", { keys: "b", disabled: this.run.index > 0 ? undefined : "First candidate" }),
+            actionButton("Next", "next", { keys: "f", disabled: this.run.index < this.run.candidates.length - 1 ? undefined : "Latest candidate" }),
+          ]
+        : [];
+    return [
+      head,
+      node("row", {
+        key: "views",
+        role: "omp.actions",
+        gap: "sm",
+        align: "center",
+        children: [
+          ...VIEWS.map(view =>
+            actionButton(view === "changes" ? `${VIEW_LABELS[view]} (${changes})` : VIEW_LABELS[view], `view:${view}`, {
+              key: `view-${view}`,
+              tone: view === this.#view ? "accent" : undefined,
+            }),
+          ),
+          node("spacer", { grow: 1 }),
+          ...this.#styleButtons(candidate.intensity),
+        ],
+      }),
+      body,
+      this.#notice ? node("text", { key: "notice", spans: [{ t: this.#notice.replace(CONTROL, ""), s: "warning" }] }) : null,
+      node("row", {
+        key: "actions",
+        role: "omp.actions",
+        gap: "sm",
+        align: "center",
+        children: [
+          ...history,
+          actionButton("Edit", "edit", { keys: "e" }),
+          actionButton("Another pass", "refine", { keys: "r" }),
+          node("spacer", { grow: 1 }),
+          actionButton("Keep original", "cancel", { keys: "escape" }),
+          actionButton("Use rewrite", "accept", { keys: "enter", tone: "accent" }),
+        ],
+      }),
+    ];
   }
 }
 
@@ -473,8 +587,8 @@ export default async function promptPolish(pi: ExtensionAPI) {
         const pending = request;
         request = undefined;
         const outcome = await ctx.ui.custom<Outcome>(
-          (tui, theme, keybindings, done) => new PolishView(run, tui, theme, keybindings, done, pending),
-          { overlay: true, overlayOptions: { anchor: "center", width: "90%", maxHeight: "90%" } },
+          (ui, theme, keybindings, done) => new PolishView(run, ui, theme, keybindings, done, pending).view(),
+          { overlay: true },
         );
         const candidate = run.current;
         if (outcome === "cancel" || !candidate) return;

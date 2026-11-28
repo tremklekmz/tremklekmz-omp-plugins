@@ -58,3 +58,5 @@ Main-chat advisors are a separate category. Advisors reviewing a subagent count 
 Manually verified on OMP 18.14.0 against a real session with one async subagent: Subagents showed $0.0973, matching the status line's `(+0.10)`, and the turn that spawned it included that cost. Navigation and the headless summary were exercised through a throwaway extension driving the component; the colored terminal rendering was not inspected.
 
 Native dialog support was exercised inside OMP 18.14.0 without model inference: the component emitted semantic nodes rather than fallback rows, and activation, Back, Refresh, Close, stale-page event rejection, and the ANSI render path passed. The actual Tern window appearance was not inspected.
+
+Ported to OMP 19.2.1's pi-tui: typechecked against the published 19.2.1 packages; loaded by the real OMP 19.2.1 binary; the terminal dialog driven through a pseudo-terminal (open, move, open Main chat, Back with `←`, refresh, close); the Tern node tree (overlay role/head, list items, Back/Refresh/Close buttons, select/activate, stale-page events) checked against pi-tui 19.2.1 without a Tern window. Requires OMP 19.2 or newer.

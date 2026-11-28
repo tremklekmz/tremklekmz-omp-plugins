@@ -66,10 +66,12 @@ Every level keeps your goal and request type (a question stays a question), hedg
 
 ## Requirements
 
-Interactive TUI with side-turn support (`ctx.runEphemeralTurn`). In print, JSON, or RPC mode the command only reports that it is unavailable.
+OMP 19.2 or newer, interactive TUI with side-turn support (`ctx.runEphemeralTurn`). In print, JSON, or RPC mode the command only reports that it is unavailable.
 
 ## Verification
 
 `bun test plugins/prompt-polish` covers settings validation, rewrite extraction (tagged, fenced, cut-off, empty), and the word diff (exact reconstruction of both sides, phrase grouping, change counts, the large-input fallback).
 
 Manually verified on OMP 18.18.3 with Claude Opus 5.5 in a scratch Git project, driving the real TUI through a pseudo-terminal: Alt+E on a typed draft opened the dialog and produced a rewrite in about a second; the Changes view showed a word diff with strikethrough removals; another pass with the note "in Czech please" produced a Czech candidate with `2/2` history; Enter placed it in the editor unsent; `/polish-undo` restored the original draft; Esc during a pass closed the dialog. The session's context usage stayed unchanged throughout. Not exercised: the Tern native dialog, the `e` edit path, the editor-changed confirmation, timeouts, and providers other than Anthropic.
+
+Ported to OMP 19.2.1's pi-tui: typechecked against the published 19.2.1 packages; driven in the real OMP 19.2.1 TUI through a pseudo-terminal (style picker, spinner, rewrite, Changes view, Esc keeps the original); the Tern node tree (overlay role/head, view/style/action buttons, diff spans, disabled history buttons, accept) checked against pi-tui 19.2.1 without a Tern window.
