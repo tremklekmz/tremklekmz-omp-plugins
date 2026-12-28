@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-This repository is an OMP plugin marketplace, not a standalone application or OMP fork. `subagent-effort-guard` gates actual resolved subagent reasoning effort before provider dispatch; `session-cost` adds `/cost`, a per-turn, per-call, per-agent spend breakdown read from session transcripts; `prompt-polish` rewrites the editor draft into a clearer prompt for review before use. Plugins run directly in a normal OMP binary.
+This repository is an OMP plugin marketplace, not a standalone application or OMP fork. `subagent-effort-guard` gates actual resolved subagent reasoning effort before provider dispatch; `session-cost` adds `/cost`, a per-turn, per-call, per-agent spend breakdown read from session transcripts; `prompt-polish` rewrites the editor draft into a clearer prompt for review before use; `subagent-spawn-gate` asks before every subagent spawn and can override its model, effort, and prompt. Plugins run directly in a normal OMP binary.
 
 ## Architecture & Data Flow
 
@@ -13,6 +13,7 @@ This repository is an OMP plugin marketplace, not a standalone application or OM
 - OMP injects the extension API and event context. Use those session/settings/UI APIs; do not mutate provider payloads or replace task/model selection.
 - `plugins/session-cost/report.ts` (pure aggregation over transcript entries), `transcripts.ts` (artifact-directory scan and tolerant JSONL parsing), and `view.ts` (pure page model) stay host-free; `index.ts` registers `/cost`, reads the session manager and agent registry, and renders the navigable component.
 - `plugins/prompt-polish/polish.ts` (settings validation, side-turn prompt text, rewrite extraction, word diff) stays host-free; `index.ts` registers the shortcut and `/polish`/`/polish-undo`, runs passes through `ctx.runEphemeralTurn` (conversation-aware, never appended to history), and renders the review overlay (ANSI and Tern native). Accepting only calls `setEditorText`; it never submits.
+- `plugins/subagent-spawn-gate/policy.ts` (item edits, selector suffixes, effort-cap prediction, model matching) stays host-free; `index.ts` asks in `tool_call`, which OMP fails closed and pauses during dialogs, then applies model and effort in `before_subagent_spawn`, matched by tool call ID and item index. That second hook fails open: keep its deadline under 30 seconds and turn every error into a block.
 
 ## Key Directories
 
@@ -20,6 +21,7 @@ This repository is an OMP plugin marketplace, not a standalone application or OM
 - `plugins/subagent-effort-guard/`: runtime adapter, pure policy, and colocated policy tests.
 - `plugins/session-cost/`: `/cost` adapter, pure report/view modules, and colocated report tests.
 - `plugins/prompt-polish/`: shortcut/command adapter and review overlay, pure prompt/diff module, and colocated tests.
+- `plugins/subagent-spawn-gate/`: approval adapter, pure policy, and colocated policy tests.
 - `.omp-plugin/`: marketplace catalog; relative plugin sources resolve beneath `plugins/`.
 
 ## Development Commands
