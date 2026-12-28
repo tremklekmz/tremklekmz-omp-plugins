@@ -1,0 +1,9 @@
+{
+  "name": "subagent-spawn-gate",
+  "version": "1.0.0",
+  "description": "Approve every subagent spawn and optionally change its model, effort, and prompt.",
+  "type": "module",
+  "omp": {
+    "extensions": ["./index.ts"]
+  }
+}

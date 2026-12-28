@@ -32,6 +32,14 @@
       "source": "./prompt-polish",
       "category": "development",
       "keywords": ["extension", "prompt", "rewrite", "editor"]
+    },
+    {
+      "name": "subagent-spawn-gate",
+      "description": "Approve every subagent spawn and optionally change its model, effort, and prompt",
+      "version": "1.0.0",
+      "source": "./subagent-spawn-gate",
+      "category": "development",
+      "keywords": ["extension", "subagents", "approval", "model"]
     }
   ]
 }
